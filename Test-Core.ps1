@@ -180,10 +180,15 @@ try {
     Restore-CasTransaction
     # Isolated login should never rewrite the active home.
     $beforeLogin=[Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasAuth))
-    function Start-CasLoginProcess([string]$Cli,[string]$LoginHome,[switch]$DeviceCode) {
+    $script:FakeLoginResult='success'
+    $script:FakeLoginCalls=0
+    function Start-CasLoginProcess([string]$Cli,[string]$LoginHome,[string]$ErrorPath,[switch]$DeviceCode) {
         Assert-Test ($LoginHome -ne $script:CasHome -and $LoginHome.StartsWith($script:CasVault)) 'Sign-in uses isolated private home'
-        Write-CasAtomic (Join-Path $LoginHome 'auth.json') (New-TestAuth 'alice' 'fresh-isolated')
-        $p=[pscustomobject]@{HasExited=$true;ExitCode=0}
+        $script:FakeLoginCalls++
+        if ($script:FakeLoginResult -eq 'callback' -and -not $DeviceCode) { [IO.File]::WriteAllText($ErrorPath,'Error logging in: socket access forbidden (os error 10013)') }
+        if ($script:FakeLoginResult -eq 'success' -or ($script:FakeLoginResult -eq 'callback' -and $DeviceCode)) { Write-CasAtomic (Join-Path $LoginHome 'auth.json') (New-TestAuth 'alice' 'fresh-isolated') }
+        $exitCode=if ($script:FakeLoginResult -eq 'exit' -or ($script:FakeLoginResult -eq 'callback' -and -not $DeviceCode)) { 2 } else { 0 }
+        $p=[pscustomobject]@{HasExited=$true;ExitCode=$exitCode}
         $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { }
         $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
         return $p
@@ -192,6 +197,19 @@ try {
     Assert-Test ($signedIn.Email -eq 'alice@example.test') 'Isolated official-login result saved into correct slot'
     Assert-Test ([Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasAuth)) -eq $beforeLogin) 'Adding account leaves active auth unchanged'
     Assert-Test (@(Get-ChildItem -LiteralPath $script:CasVault -Directory -Filter 'login-*').Count -eq 0) 'Temporary sign-in credentials cleaned up'
+    $script:FakeLoginResult='callback'; $script:FakeLoginCalls=0
+    Assert-Throws { Add-CasLogin (Get-CasNextSlot) $fakeInstall } 'LOGIN_CALLBACK' 'Blocked browser callback is explained without changing login method'
+    Assert-Test ($script:FakeLoginCalls -eq 1) 'Browser failure never starts device-code sign-in without user selection'
+    $script:FakeLoginCalls=0
+    $null=Add-CasLogin 1 $fakeInstall -DeviceCode
+    Assert-Test ($script:FakeLoginCalls -eq 1) 'Explicit device-code sign-in uses the selected method'
+    $savedBefore=[Convert]::ToBase64String([IO.File]::ReadAllBytes((Get-CasSlotPath 2)))
+    $script:FakeLoginResult='exit'
+    Assert-Throws { Add-CasLogin (Get-CasNextSlot) $fakeInstall } 'LOGIN_EXIT' 'Failed official sign-in reports its exit code'
+    $script:FakeLoginResult='missing'
+    Assert-Throws { Add-CasLogin (Get-CasNextSlot) $fakeInstall } 'LOGIN_NOAUTH' 'Successful CLI exit without auth is reported separately'
+    Assert-Test ([Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasAuth)) -eq $beforeLogin -and [Convert]::ToBase64String([IO.File]::ReadAllBytes((Get-CasSlotPath 2))) -eq $savedBefore) 'Failed sign-in leaves live and saved accounts unchanged'
+    Assert-Test (@(Get-ChildItem -LiteralPath $script:CasVault -Directory -Filter 'login-*').Count -eq 0) 'Failed sign-in cleans up isolated temporary homes'
     Write-Host ''
     Write-Host ("All $script:Passed checks passed. No real account or desktop app was used.") -ForegroundColor Cyan
     if ($env:OS -eq 'Windows_NT') { Write-Host 'Windows DPAPI and private folder permissions were exercised.' }

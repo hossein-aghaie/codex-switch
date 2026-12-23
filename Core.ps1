@@ -429,14 +429,20 @@ function Invoke-CasSwitch([int]$Slot, $Installation, [switch]$Force) {
     }
 }
 
-function Start-CasLoginProcess([string]$Cli, [string]$LoginHome, [switch]$DeviceCode) {
+function Start-CasLoginProcess([string]$Cli, [string]$LoginHome, [string]$ErrorPath, [switch]$DeviceCode) {
     $oldHome=[Environment]::GetEnvironmentVariable('CODEX_HOME','Process')
     $arguments=@('login')
     if ($DeviceCode) { $arguments+= '--device-auth' }
     try {
         [Environment]::SetEnvironmentVariable('CODEX_HOME',$LoginHome,'Process')
-        return (Start-Process -FilePath $Cli -ArgumentList $arguments -WorkingDirectory $LoginHome -PassThru -WindowStyle Normal)
+        return (Start-Process -FilePath $Cli -ArgumentList $arguments -WorkingDirectory $LoginHome -PassThru -WindowStyle Normal -RedirectStandardError $ErrorPath)
     } finally { [Environment]::SetEnvironmentVariable('CODEX_HOME',$oldHome,'Process') }
+}
+
+function Test-CasLoginCallbackDenied([string]$ErrorPath) {
+    if (-not [IO.File]::Exists($ErrorPath)) { return $false }
+    # Inspect only this known Windows socket error; never display raw CLI output or one-time codes.
+    return ([IO.File]::ReadAllText($ErrorPath) -match '(?i)(os error 10013|WSAEACCES|socket in a way forbidden)')
 }
 
 function Add-CasLogin([int]$Slot, $Installation, [switch]$DeviceCode) {
@@ -446,17 +452,25 @@ function Add-CasLogin([int]$Slot, $Installation, [switch]$DeviceCode) {
     $process=$null
     try {
         [IO.File]::WriteAllText((Join-Path $temp 'config.toml'), 'cli_auth_credentials_store = "file"', [Text.UTF8Encoding]::new($false))
-        $process=Start-CasLoginProcess $Installation.Cli $temp -DeviceCode:$DeviceCode
-        & $script:CasReport 'Finish official sign-in in the browser / login window. Close that login window to cancel.'
+        $errorPath=Join-Path $temp 'login-error.txt'
+        $process=Start-CasLoginProcess $Installation.Cli $temp $errorPath -DeviceCode:$DeviceCode
+        & $script:CasReport $(if ($DeviceCode) { 'Finish device-code sign-in in the official login window.' } else { 'Finish official sign-in in the browser / login window. Close that login window to cancel.' })
         $deadline=[DateTime]::UtcNow.AddMinutes(10)
         while (-not $process.HasExited) {
-            if ([DateTime]::UtcNow -gt $deadline) { try { $process.Kill() } catch { }; throw 'CAS|LOGIN|Sign-in timed out. Existing accounts were not changed.' }
+            if ([DateTime]::UtcNow -gt $deadline) { try { $process.Kill() } catch { }; throw 'CAS|LOGIN_TIMEOUT|Official sign-in did not finish within ten minutes.' }
             Wait-Cas 150
             $process.Refresh()
         }
         $process.WaitForExit()
+        $exitCode=$process.ExitCode
+        $process.Dispose(); $process=$null
+        if ($exitCode -ne 0) {
+            if (-not $DeviceCode -and (Test-CasLoginCallbackDenied $errorPath)) { throw 'CAS|LOGIN_CALLBACK|The browser callback port is unavailable.' }
+            $kind=if ($DeviceCode) { 'LOGIN_DEVICE_EXIT' } else { 'LOGIN_EXIT' }
+            throw ('CAS|'+$kind+'|'+$exitCode)
+        }
         $loginPath=Join-Path $temp 'auth.json'
-        if ($process.ExitCode -ne 0 -or -not [IO.File]::Exists($loginPath)) { throw 'CAS|LOGIN|Official sign-in was cancelled or failed. Existing accounts were not changed.' }
+        if (-not [IO.File]::Exists($loginPath)) { throw 'CAS|LOGIN_NOAUTH|Official sign-in finished without a local auth file.' }
         return (Save-CasAccount $Slot ([IO.File]::ReadAllBytes($loginPath)))
     } finally {
         if ($null -ne $process) { $process.Dispose() }

@@ -106,6 +106,7 @@ try {
     $script:Ui=@{}
     foreach ($name in @('CurrentEmail','ModeText','AccountList','AddButton','SaveCurrentButton','PrevButton','NextButton','PageText','CountText','DeviceCode','OpenButton','RecoveryActions','KeepCurrentButton','RestoreButton','StatusText','StatusHelp')) { $script:Ui[$name]=$window.FindName($name) }
     $script:Busy=$false
+    $script:StatusIsError=$false
     $script:Installation=$null
     $script:Page=if ($PreviewImage) { [Math]::Max(0,$PreviewPage) } else { 0 }
     $script:PageSize=if ($window.Height -lt 630) { 2 } else { 3 }
@@ -121,6 +122,7 @@ try {
         $display=switch ($Message) {
             'Closing Codex...' { 'در حال بستن کدکس و حفظ نشست فعلی…' }
             'Opening Codex with the selected account...' { 'در حال بازکردن کدکس با حساب انتخاب‌شده…' }
+            'Finish device-code sign-in in the official login window.' { 'کد دستگاه را در پنجرهٔ رسمی ببین و ورود را در نشانی نشان‌داده‌شده کامل کن.' }
             default { 'ورود را در صفحه رسمی مرورگر یا پنجره ورود کامل کن؛ برای لغو، پنجره ورود را ببند.' }
         }
         $script:Ui.StatusText.Text=$display
@@ -203,7 +205,7 @@ try {
         $script:Ui.OpenButton.IsEnabled=(-not $state.Pending)
         $script:Ui.OpenButton.Visibility=if ($state.Pending) { 'Collapsed' } else { 'Visible' }
         $script:Ui.RecoveryActions.Visibility=if ($state.Pending) { 'Visible' } else { 'Collapsed' }
-        $statusColor=if ($state.Pending) { '#F5C77A' } else { '#81D9B3' }
+        $statusColor=if ($state.Pending) { '#F5C77A' } elseif ($script:StatusIsError) { '#F5C77A' } else { '#81D9B3' }
         $script:Ui.StatusText.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString($statusColor)
         $canKeep=($state.Pending -and $state.FileMode -and $null -ne $state.Current -and @($items | Where-Object { $_.State -eq 'saved' -and $_.Id -eq $state.Current.Id }).Count -gt 0)
         $script:Ui.KeepCurrentButton.IsEnabled=$canKeep
@@ -228,7 +230,12 @@ try {
                 'INSTALL' { 'نصب برنامه رسمی کدکس به‌طور دقیق پیدا نشد. برنامه را از منوی Start باز و نصبش را بررسی کن.' }
                 'CLI' { 'ابزار رسمی ورود در نصب کدکس پیدا نشد. برنامه رسمی را به‌روز کن؛ چیزی از منبع دیگر نصب نمی‌شود.' }
                 'CONFIG' { 'ساختار تنظیمات نیاز به بررسی دارد؛ ابزار آن را حدسی تغییر نداد.' }
-                'LOGIN' { 'ورود رسمی کامل نشد یا لغو شد. حساب‌های ذخیره‌شده تغییر نکردند.' }
+                'LOGIN' { 'ورود کامل نشد. اگر صفحهٔ ورود باز نشد، «ورود با کد دستگاه» را امتحان کن. حساب‌های ذخیره‌شده تغییر نکردند.' }
+                'LOGIN_TIMEOUT' { 'ورود پس از ده دقیقه کامل نشد. دوباره تلاش کن؛ حساب‌های ذخیره‌شده تغییر نکردند.' }
+                'LOGIN_EXIT' { 'ورود کامل نشد. خطای پنجرهٔ ورود را بررسی کن؛ حساب‌های ذخیره‌شده تغییر نکردند. کد خروج: '+$parts[2] }
+                'LOGIN_CALLBACK' { 'ورود مرورگری باز نشد؛ پورت محلی ۱۴۵۵ اشغال یا مسدود است. برای ورود با کد، تیک «ورود با کد دستگاه» را بزن و دوباره تلاش کن. حساب‌ها تغییر نکردند.' }
+                'LOGIN_DEVICE_EXIT' { 'ورود با کد دستگاه کامل نشد. اگر روش کد دستگاه برای حسابت غیرفعال است، آن را در تنظیمات امنیتی حساب فعال کن؛ حساب‌های ذخیره‌شده تغییر نکردند. کد خروج: '+$parts[2] }
+                'LOGIN_NOAUTH' { 'پنجرهٔ ورود بسته شد، اما نشست تازه ذخیره نشد. دوباره تلاش کن؛ حساب‌های ذخیره‌شده تغییر نکردند.' }
                 'PENDING' { 'سوییچ قبلی کامل نشده؛ از بخش پایین پنجره یکی از دو راهِ ادامه یا بازگشت را انتخاب کن.' }
                 'RECOVERY' { 'بازیابی سوییچ نیمه‌تمام در دسترس نیست؛ وضعیت فایل‌ها را بررسی کن.' }
                 'ROLLBACK' { 'سوییچ کامل نشد و بازگشت خودکار هم موفق نبود. در بخش پایین پنجره وضعیت حساب فعلی را بررسی کن؛ پشتیبان رمزگذاری‌شده حفظ شده است.' }
@@ -240,16 +247,17 @@ try {
                 'VERIFY' { 'هویت محلی بعد از سوییچ با حساب انتخابی مطابقت نداشت؛ وضعیت قبلی بازگردانده شد.' }
                 default { 'عملیات کامل نشد؛ جزئیات زیر را بررسی کن.' }
             }
-            $text=$summary+"`n`n"+$parts[2]+"`n"+'کد: '+$parts[1]
+            $text=$summary
         } else {
-            $text='عملیات کامل نشد. جزئیات حساس نمایش داده نمی‌شود. نوع خطا: '+$Record.Exception.GetType().Name+' · کد: '+$Record.Exception.HResult
+            $text='عملیات کامل نشد. نوع خطا: '+$Record.Exception.GetType().Name+' · کد: '+$Record.Exception.HResult
         }
+        $script:StatusIsError=$true
         $script:Ui.StatusText.Text=$text
-        $null=[Windows.MessageBox]::Show($window,$text,'Codex Switch','OK','Warning')
     }
 
     function Invoke-CasUiAction([scriptblock]$Action, [switch]$AllowForce) {
         if ($script:Busy) { return }
+        $script:StatusIsError=$false
         $script:Busy=$true
         foreach ($key in @('AccountList','AddButton','SaveCurrentButton','PrevButton','NextButton','OpenButton','KeepCurrentButton','RestoreButton','DeviceCode')) { $script:Ui[$key].IsEnabled=$false }
         try {
@@ -281,12 +289,9 @@ try {
         }
     }
     function Invoke-UiLogin([int]$Slot, [switch]$Existing) {
-        $title=if ($Existing) { 'ورود دوباره به همین حساب' } else { 'افزودن حساب' }
-        $message=if ($Existing) { 'این گزینه برای وقتی است که ورود این حساب در Codex منقضی شده یا کار نمی‌کند. پنجرهٔ ورود رسمی باز می‌شود؛ همان حسابِ این ردیف را انتخاب کن. نشست فعال Codex در این مرحله عوض نمی‌شود.' } else { 'پنجرهٔ ورود رسمی باز می‌شود. حساب موردنظر را در مرورگر بررسی کن. رمز و کد تأیید را فقط در صفحه رسمی وارد کن. نشست فعلی کدکس با این مرحله عوض نمی‌شود.' }
-        $answer=[Windows.MessageBox]::Show($window,$message,$title,'OKCancel','Information')
-        if ($answer -ne 'OK') { return }
         Invoke-CasUiAction {
             param($Force)
+            $script:Ui.StatusText.Text=if ($Existing) { 'ورود رسمی همان حساب را کامل کن؛ حساب فعال تغییر نمی‌کند.' } else { 'در پنجرهٔ ورود رسمی، حساب تازه را انتخاب کن؛ حساب فعال تغییر نمی‌کند.' }
             $account=Add-CasLogin $Slot (Get-UiInstallation) -DeviceCode:([bool]$script:Ui.DeviceCode.IsChecked)
             $script:AutoSized=$false
             $script:Page=[int][Math]::Floor((@((Get-CasStatus).Slots).Count-1)/$script:PageSize)
