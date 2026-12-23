@@ -23,7 +23,7 @@ try {
 
 [xml]$xaml=@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
- xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Codex Switch · حساب‌های محلی"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Codex Switch v0.2.0 · حساب‌های محلی"
  Width="900" Height="630" MinWidth="680" MinHeight="540" WindowStartupLocation="CenterScreen"
  Background="#0C1221" Foreground="#ECF2FF" FontFamily="Segoe UI" FontSize="14"
  UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
@@ -65,7 +65,14 @@ try {
   <Grid Grid.Row="2" Margin="0,0,0,10">
    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
    <StackPanel><TextBlock Text="حساب‌ها" FontSize="18" FontWeight="SemiBold"/>
+    <WrapPanel>
     <CheckBox x:Name="DeviceCode" Content="ورود با کد دستگاه" Foreground="#B8C9E8" FlowDirection="RightToLeft" HorizontalAlignment="Left" FontSize="11" Margin="0,4,0,0"/>
+    <StackPanel x:Name="CloseOptions" Orientation="Horizontal" Margin="12,0,0,0">
+    <CheckBox x:Name="AutoClose" Content="بستن اجباری خودکار" IsChecked="False" ToolTip="اگر کدکس عادی بسته نشود، پردازش‌های همین نصب بدون پرسش دوم بسته می‌شوند. ممکن است کار ذخیره‌نشده از دست برود." Foreground="#FFD19B" FlowDirection="RightToLeft" FontSize="11" VerticalAlignment="Center"/>
+     <ComboBox x:Name="CloseDelay" Width="54" Height="24" FontSize="12" Foreground="#142135" Margin="8,0,5,0" MaxDropDownHeight="220" ToolTip="مهلت خروج عادی کدکس پیش از بستن اجباری یا نمایش پیام تأیید" AutomationProperties.Name="مهلت خروج به ثانیه"/>
+     <TextBlock Text="ثانیه" VerticalAlignment="Center" FontSize="11" Foreground="#FFD19B"/>
+    </StackPanel>
+    </WrapPanel>
    </StackPanel>
    <Button x:Name="SaveCurrentButton" Grid.Column="1" Content="ذخیره نشست فعلی" MinWidth="125" VerticalAlignment="Center" Margin="8,0,0,0"/>
    <Button x:Name="AddButton" Grid.Column="2" Content="+ افزودن حساب" Background="#416FE6" BorderBrush="#5682F1" MinWidth="116" VerticalAlignment="Center" Margin="8,0,0,0"/>
@@ -104,7 +111,28 @@ try {
         if ($PreviewHeight -ge $window.MinHeight) { $window.Height=$PreviewHeight }
     }
     $script:Ui=@{}
-    foreach ($name in @('CurrentEmail','ModeText','AccountList','AddButton','SaveCurrentButton','PrevButton','NextButton','PageText','CountText','DeviceCode','OpenButton','RecoveryActions','KeepCurrentButton','RestoreButton','StatusText','StatusHelp')) { $script:Ui[$name]=$window.FindName($name) }
+    foreach ($name in @('CurrentEmail','ModeText','AccountList','AddButton','SaveCurrentButton','PrevButton','NextButton','PageText','CountText','DeviceCode','AutoClose','CloseOptions','CloseDelay','OpenButton','RecoveryActions','KeepCurrentButton','RestoreButton','StatusText','StatusHelp')) { $script:Ui[$name]=$window.FindName($name) }
+    $script:Ui.CloseDelay.ItemsSource=(1..60)
+    $script:Ui.CloseDelay.SelectedIndex=(Get-CasCloseDelay)-1
+    $script:ResettingDelay=$false
+    $script:Ui.CloseDelay.Add_SelectionChanged({
+        if ($script:ResettingDelay -or $script:Ui.CloseDelay.SelectedIndex -lt 0) { return }
+        try { Set-CasCloseDelay ($script:Ui.CloseDelay.SelectedIndex+1) }
+        catch {
+            $script:ResettingDelay=$true
+            try { $script:Ui.CloseDelay.SelectedIndex=(Get-CasCloseDelay)-1 }
+            finally { $script:ResettingDelay=$false }
+            $null=[Windows.MessageBox]::Show($window,'زمان ذخیره نشد. مقدار قبلی نمایش داده می‌شود.','تنظیمات','OK','Warning')
+        }
+    })
+    $script:Ui.AutoClose.IsChecked=Get-CasAutoClose
+    $script:Ui.AutoClose.Add_Click({
+        try { Set-CasAutoClose ([bool]$script:Ui.AutoClose.IsChecked) }
+        catch {
+            $script:Ui.AutoClose.IsChecked=Get-CasAutoClose
+            $null=[Windows.MessageBox]::Show($window,'ذخیرهٔ تنظیم انجام نشد. وضعیت قبلی را بررسی کن.','تنظیمات','OK','Warning')
+        }
+    })
     $script:Busy=$false
     $script:StatusIsError=$false
     $script:Installation=$null
@@ -129,9 +157,50 @@ try {
         & $script:CasPump
     }
 
+    $script:LaunchChoice=@{}
     function Get-UiInstallation {
-        # Re-discover every time so app updates cannot leave stale package paths.
-        return (Find-CasInstallation)
+        $ask=[bool]([Windows.Input.Keyboard]::Modifiers -band [Windows.Input.ModifierKeys]::Shift)
+        if ($ask) { $script:LaunchChoice.Clear() }
+        return (Find-CasInstallation -PromptForEntry:($ask -or $script:LaunchChoice.Count -gt 0) -ChooseEntry {
+            param($Entries,$PackageName)
+            $previous=$script:LaunchChoice[$PackageName]
+            if ($previous -and @($Entries.Aumid) -contains $previous) { return $previous }
+            $dialog=[Windows.Window]::new()
+            $dialog.Owner=$window
+            $dialog.Title='انتخاب برنامهٔ Codex'
+            $dialog.SizeToContent='WidthAndHeight'
+            $dialog.WindowStartupLocation='CenterOwner'
+            $stack=[Windows.Controls.StackPanel]::new()
+            $stack.Margin='18'
+            $dialog.Content=$stack
+            $hint=[Windows.Controls.TextBlock]::new()
+            $hint.FlowDirection='RightToLeft'
+            $hint.Text='ورودی Codex را انتخاب کن. اگر مطمئن نیستی، لغو را بزن و Diagnose.cmd را اجرا کن.'
+            $null=$stack.Children.Add($hint)
+            foreach ($entry in $Entries) {
+                $btn=[Windows.Controls.Button]::new()
+                $btn.Margin='0,10,0,0'
+                $btn.Padding='12,8'
+                $btn.Content=($entry.Label+'    |    '+$entry.Id+'    |    '+$entry.Exe)
+                $btn.Tag=$entry.Aumid
+                $btn.Add_Click({
+                    param($sender,$eventArgs)
+                    $ownerWindow=[Windows.Window]::GetWindow($sender)
+                    $ownerWindow.Tag=$sender.Tag
+                    $ownerWindow.DialogResult=$true
+                })
+                $null=$stack.Children.Add($btn)
+            }
+            $cancel=[Windows.Controls.Button]::new()
+            $cancel.Content='لغو'
+            $cancel.Margin='0,12,0,0'
+            $cancel.IsCancel=$true
+            $null=$stack.Children.Add($cancel)
+            if ($dialog.ShowDialog() -eq $true) {
+                $script:LaunchChoice[$PackageName]=$dialog.Tag
+                return $dialog.Tag
+            }
+        })
     }
     function Render-CasAccounts($Items, [bool]$Pending) {
         $pages=[Math]::Max(1,[int][Math]::Ceiling($Items.Count / $script:PageSize))
@@ -201,6 +270,7 @@ try {
         $script:Ui.SaveCurrentButton.IsEnabled=($null -ne $state.Current -and -not $state.Pending)
         $script:Ui.AddButton.Visibility=if ($state.Pending) { 'Collapsed' } else { 'Visible' }
         $script:Ui.SaveCurrentButton.Visibility=if ($state.Pending) { 'Collapsed' } else { 'Visible' }
+        $script:Ui.CloseOptions.Visibility=if ($state.Pending) { 'Collapsed' } else { 'Visible' }
         $script:Ui.DeviceCode.Visibility=if ($state.Pending) { 'Collapsed' } else { 'Visible' }
         $script:Ui.OpenButton.IsEnabled=(-not $state.Pending)
         $script:Ui.OpenButton.Visibility=if ($state.Pending) { 'Collapsed' } else { 'Visible' }
@@ -227,7 +297,14 @@ try {
                 'FORMAT' { 'نشست خوانده‌شده پشتیبانی نمی‌شود؛ با دکمه افزودن، ورود رسمی انجام بده.' }
                 'DIFFERENT' { 'این ردیف متعلق به حساب دیگری است. برای حساب تازه، «افزودن حساب» را بزن.' }
                 'DUPLICATE' { 'این حساب قبلاً ذخیره شده است؛ ردیف همان حساب را انتخاب کن.' }
-                'INSTALL' { 'نصب برنامه رسمی کدکس به‌طور دقیق پیدا نشد. برنامه را از منوی Start باز و نصبش را بررسی کن.' }
+                'INSTALL_QUERY' { 'ویندوز نتوانست فهرست بسته‌ها را بخواند. Diagnose.cmd را اجرا کن. کد '+$parts[2] }
+                'INSTALL_NONE' { 'بستهٔ OpenAI.Codex برای کاربر فعلی پیدا نشد. Diagnose.cmd را اجرا کن.' }
+                'INSTALL_PATH' { 'نصب کدکس ثبت شده، اما مسیر یا وضعیت آن معتبر نیست. Diagnose.cmd را اجرا کن.' }
+                'INSTALL_MULTI' { 'چند نصب معتبر کدکس پیدا شد. تعداد '+$parts[2]+' · Diagnose.cmd را اجرا کن.' }
+                'INSTALL_MANIFEST' { 'اطلاعات اجرای بسته خوانده نشد. Diagnose.cmd را اجرا کن.' }
+                'CANCELLED' { 'انتخاب برنامه لغو شد. حساب تغییر نکرد.' }
+                'INSTALL_ENTRY' { 'شناسه اجرای کدکس مشخص نیست. تعداد گزینه‌ها '+$parts[2]+' · Diagnose.cmd را اجرا کن.' }
+                'STILL_OPEN' { 'کدکس یا یکی از پردازش‌هایش هنوز باز است. از کنار ساعت ویندوز هم خروج را بررسی کن.' }
                 'CLI' { 'ابزار رسمی ورود در نصب کدکس پیدا نشد. برنامه رسمی را به‌روز کن؛ چیزی از منبع دیگر نصب نمی‌شود.' }
                 'CONFIG' { 'ساختار تنظیمات نیاز به بررسی دارد؛ ابزار آن را حدسی تغییر نداد.' }
                 'LOGIN' { 'ورود کامل نشد. اگر صفحهٔ ورود باز نشد، «ورود با کد دستگاه» را امتحان کن. حساب‌های ذخیره‌شده تغییر نکردند.' }
@@ -255,17 +332,23 @@ try {
         $script:Ui.StatusText.Text=$text
     }
 
-    function Invoke-CasUiAction([scriptblock]$Action, [switch]$AllowForce) {
+    function Invoke-CasUiAction([scriptblock]$Action, [switch]$AllowForce, [switch]$AutoClose) {
         if ($script:Busy) { return }
         $script:StatusIsError=$false
         $script:Busy=$true
-        foreach ($key in @('AccountList','AddButton','SaveCurrentButton','PrevButton','NextButton','OpenButton','KeepCurrentButton','RestoreButton','DeviceCode')) { $script:Ui[$key].IsEnabled=$false }
+        $script:CasApproved=@()
+        $script:CasPackageOnly=$false
+        foreach ($key in @('AccountList','AddButton','SaveCurrentButton','PrevButton','NextButton','OpenButton','KeepCurrentButton','RestoreButton','DeviceCode','CloseOptions')) { $script:Ui[$key].IsEnabled=$false }
         try {
             try { & $Action $false }
             catch {
                 if ($AllowForce -and $_.Exception.Message -like 'CAS|RUNNING|*') {
-                    $names=$_.Exception.Message.Split('|',3)[2]
-                    $answer=[Windows.MessageBox]::Show($window,('این پردازش‌های کدکس هنوز بسته نشده‌اند:'+"`n"+$names+"`n`n"+'کار ذخیره‌نشده ممکن است از دست برود. فقط همین پردازش‌های تأییدشده به اجبار بسته شوند؟'),'بستن کدکس','YesNo','Warning')
+                    if ($AutoClose -and $script:CasPackageOnly -and $script:CasApproved.Count -gt 0) {
+                        $answer='Yes'
+                    } else {
+                        $names=$_.Exception.Message.Split('|',3)[2]
+                        $answer=[Windows.MessageBox]::Show($window,('این پردازش‌های کدکس هنوز بسته نشده‌اند:'+"`n"+$names+"`n`n"+'کار ذخیره‌نشده ممکن است از دست برود. فقط همین پردازش‌های تأییدشده به اجبار بسته شوند؟'),'بستن کدکس','YesNo','Warning')
+                    }
                     if ($answer -eq 'Yes') { & $Action $true }
                     else { $script:Ui.StatusText.Text='لغو شد؛ حساب تغییر نکرد.' }
                 } else { throw }
@@ -273,18 +356,24 @@ try {
         } catch { Show-CasError $_ }
         finally {
             $script:Busy=$false
-            foreach ($key in @('AccountList','AddButton','SaveCurrentButton','PrevButton','NextButton','OpenButton','KeepCurrentButton','RestoreButton','DeviceCode')) { $script:Ui[$key].IsEnabled=$true }
+            foreach ($key in @('AccountList','AddButton','SaveCurrentButton','PrevButton','NextButton','OpenButton','KeepCurrentButton','RestoreButton','DeviceCode','CloseOptions')) { $script:Ui[$key].IsEnabled=$true }
             try { Update-CasUi } catch { $script:Ui.StatusText.Text='خواندن وضعیت کامل نشد؛ برنامه را دوباره باز کن.' }
         }
     }
 
     function Invoke-UiSwitch([int]$Slot) {
-        $answer=[Windows.MessageBox]::Show($window,'کارهای باز کدکس را ذخیره کرده‌ای؟ ابزار کدکس را می‌بندد، حساب را عوض می‌کند و دوباره بازش می‌کند. در نسخه‌های یکپارچه، پنجره ChatGPT همین نصب هم بسته می‌شود.','جابه‌جایی حساب','YesNo','Question')
+        $delaySeconds=$script:Ui.CloseDelay.SelectedIndex+1
+        $automatic=[bool]$script:Ui.AutoClose.IsChecked
+        $notice='کارهای باز را ذخیره کرده‌ای؟ کدکس و پنجره‌های ChatGPT همین نصب بسته می‌شوند و کدکس با حساب انتخابی باز می‌شود.'
+        if ($automatic) {
+            $notice+="`n`n"+'بستن اجباری خودکار روشن است. اگر پس از '+$delaySeconds+' ثانیه پردازش‌های همین نصب باز بمانند، بدون پرسش دوباره بسته می‌شوند و ممکن است کار ذخیره‌نشده از دست برود.'
+        }
+        $answer=[Windows.MessageBox]::Show($window,$notice,'جابه‌جایی حساب','YesNo','Question','No')
         if ($answer -ne 'Yes') { return }
-        Invoke-CasUiAction -AllowForce -Action {
+        Invoke-CasUiAction -AllowForce -AutoClose:$automatic -Action {
             param($Force)
             $installation=Get-UiInstallation
-            $account=Invoke-CasSwitch $Slot $installation -Force:$Force
+            $account=Invoke-CasSwitch $Slot $installation -Force:$Force -CloseDelay $delaySeconds
             $script:Ui.StatusText.Text='حساب انتخاب شد: '+$account.Email+' · حساب نمایش‌داده‌شده داخل کدکس را هم بررسی کن.'
         }
     }

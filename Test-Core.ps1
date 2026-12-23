@@ -38,6 +38,22 @@ $vault=Join-Path $testRoot 'vault'
 $null=[IO.Directory]::CreateDirectory($testHome)
 try {
     Initialize-Cas $testHome $vault
+    Assert-Test ((Get-CasCloseDelay) -eq 6) 'Delay defaults to six seconds'
+    foreach ($seconds in @(1,3,60)) {
+        Set-CasCloseDelay $seconds
+        Assert-Test ((Get-CasCloseDelay) -eq $seconds) 'Persist selected delay'
+    }
+    [IO.File]::WriteAllText((Join-Path $script:CasVault 'close-delay.txt'),'61')
+    Assert-Test ((Get-CasCloseDelay) -eq 6) 'Invalid delay falls back to default'
+    Assert-Test (-not (Get-CasAutoClose)) 'Auto close defaults off'
+    Set-CasAutoClose $true
+    Assert-Test (Get-CasAutoClose) 'Persist auto close'
+    Set-CasAutoClose $false
+    Assert-Test (-not (Get-CasAutoClose)) 'Disable auto close'
+    $inside=[pscustomobject]@{Path='C:\Apps\Codex\app\ChatGPT.exe'}
+    $outside=[pscustomobject]@{Path='C:\Apps\CodexOther\codex.exe'}
+    Assert-Test (Test-CasAutoCloseScope @($inside) 'C:\Apps\Codex') 'Allow same package'
+    Assert-Test (-not (Test-CasAutoCloseScope @($inside,$outside) 'C:\Apps\Codex')) 'Mixed paths still require confirmation'
     $a=New-TestAuth 'alice'
     $b=New-TestAuth 'bob'
     $freshA=New-TestAuth 'alice' 'refresh-NEW'
@@ -92,6 +108,12 @@ try {
     Assert-Test (-not (Test-CasProcess 'codex-windows-sandbox-service' ($pkg+'\app\resources\codex-windows-sandbox-service.exe') $pkg '')) 'Persistent sandbox service excluded'
     Assert-Test (-not (Test-CasProcess 'ChatGPT' '' $pkg '')) 'Unreadable path is never authorized for termination'
     Assert-Test (Test-CasProcess 'codex' 'C:\Users\A\.vscode\extensions\openai.chatgpt-1\bin\codex.exe' $pkg '') 'VS Code Codex child detected without blocking all VS Code'
+    $hostPath=$pkg+'\app\resources\plugins\openai-bundled\plugins\chrome\extension-host\windows\x64\extension-host.exe'
+    Assert-Test (Test-CasChromeHost 'extension-host' $hostPath $pkg) 'Identify registered Chrome host'
+    Assert-Test (-not (Test-CasProcess 'extension-host' $hostPath $pkg '')) 'Chrome bridge does not block switching or receive kill requests'
+    Assert-Test (Test-CasProcess 'extension-host' ($pkg+'\other\extension-host.exe') $pkg '') 'No name-only exemption'
+    Assert-Test (-not (Test-CasChromeHost 'extension-host' $hostPath ($pkg+'2'))) 'Check exact package root'
+    Assert-Test (Test-CasProcess 'codex' ($pkg+'\app\resources\codex.exe') $pkg '') 'Bundled CLI remains monitored'
     $configBefore=[Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasConfig))
     $authBefore=[Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasAuth))
     Backup-CasTransaction
@@ -124,12 +146,120 @@ try {
     Assert-Throws { Complete-CasPendingWithCurrent } 'FILEMODE' 'Keyring mode cannot confirm local auth file'
     Restore-CasTransaction
     Assert-Test (Test-CasFileMode) 'Recovery restores file mode after unsafe confirmation'
+    & {
+        function Wait-Cas($Milliseconds) {}
+        $sample=[pscustomobject]@{Name='OpenAI.Codex';PackageFamilyName='OpenAI.Codex_test';PackageFullName='sample';InstallLocation=$testHome;Status='Ok'}
+        $script:queries=0
+        function Get-AppxPackage($Name,$PackageTypeFilter,$ErrorAction) {
+            $script:queries++
+            if ($script:queries -gt 2) { $sample }
+        }
+        function Get-StartApps($ErrorAction) {
+            1..2 | ForEach-Object { [pscustomobject]@{AppID='OpenAI.Codex_test!Desktop'} }
+        }
+        $result=Find-CasInstallation
+        Assert-Test ($result.Aumid -eq 'OpenAI.Codex_test!Desktop' -and $script:queries -eq 3) 'Retry empty results and deduplicate Start entries'
+        & {
+            function Get-StartApps($ErrorAction) {
+                [pscustomobject]@{AppID='OpenAI.Codex_test!A';Name='ChatGPT'}
+                [pscustomobject]@{AppID='OpenAI.Codex_test!B';Name='Codex'}
+            }
+            function Get-AppxPackageManifest($Package,$ErrorAction) {
+                return [xml]'<Package><Applications><Application Id="A" Executable="app\ChatGPT.exe"/><Application Id="B" Executable="app\Codex.exe"/></Applications></Package>'
+            }
+            Assert-Test ((Resolve-CasInstallation).Aumid -eq 'OpenAI.Codex_test!B') 'Prefer exact Codex label among two valid apps'
+            function Get-StartApps($ErrorAction) {
+                [pscustomobject]@{AppID='OpenAI.Codex_test!A';Name='Codex'}
+                [pscustomobject]@{AppID='OpenAI.Codex_test!B';Name='Codex'}
+            }
+            Assert-Throws { Resolve-CasInstallation } 'INSTALL_ENTRY' 'Do not guess between identical names'
+            Assert-Test ((Find-CasInstallation -ChooseEntry { param($choices) $choices[1].Aumid }).Aumid -eq 'OpenAI.Codex_test!B') 'Accept explicit selection'
+            Assert-Throws { Resolve-CasInstallation -ChooseEntry { 'Other!App' } } 'CANCELLED' 'Reject unlisted choice'
+            Assert-Throws { Resolve-CasInstallation -ChooseEntry { } } 'CANCELLED' 'Cancel safely'
+        }
+        & {
+            $fixture=$sample.PSObject.Copy()
+            $fixture.PackageFamilyName='OpenAI.Codex_2p2nqsd0c76g0'
+            function Get-AppxPackage($Name,$PackageTypeFilter,$ErrorAction) { $fixture }
+            function Get-StartApps($ErrorAction) {
+                [pscustomobject]@{AppID='OpenAI.Codex_2p2nqsd0c76g0!Skydive';Name='Skydive'}
+                [pscustomobject]@{AppID='OpenAI.Codex_2p2nqsd0c76g0!App';Name='ChatGPT'}
+            }
+            function Get-AppxPackageManifest($Package,$ErrorAction) {
+                return [xml]'<Package><Applications><Application Id="Skydive" Executable="app/ChatGPT.exe"/><Application Id="App" Executable="app/ChatGPT.exe"/><Application Id="CodexChromeNativeHost" Executable="app\resources\plugins\extension-host.exe"/><Application Id="CodexCoreCommandRunner" Executable="app/resources/codex-command-runner.exe"/></Applications></Package>'
+            }
+            Assert-Test ((Find-CasInstallation).Aumid -eq 'OpenAI.Codex_2p2nqsd0c76g0!App') 'Shared ChatGPT binary selects App even when Skydive appears first'
+            Assert-Test ((Find-CasInstallation -PromptForEntry -ChooseEntry { param($choices) ($choices | Where-Object { $_.Id -eq 'Skydive' }).Aumid }).Aumid -eq 'OpenAI.Codex_2p2nqsd0c76g0!Skydive') 'Manual choice overrides shared binary default'
+            function Get-StartApps($ErrorAction) {
+                [pscustomobject]@{AppID='OpenAI.Codex_2p2nqsd0c76g0!App';Name='ChatGPT'}
+                [pscustomobject]@{AppID='OpenAI.Codex_2p2nqsd0c76g0!Skydive';Name='Unknown'}
+            }
+            Assert-Throws { Resolve-CasInstallation } 'INSTALL_ENTRY' 'Changed labels require review'
+        }
+        function Get-StartApps($ErrorAction) { throw 'Unavailable' }
+        function Get-AppxPackageManifest($Package,$ErrorAction) {
+            return [xml]'<Package><Applications><Application Id="Other"/><Application Id="Main" Executable="app\Codex.exe"/></Applications></Package>'
+        }
+        Assert-Test ((Resolve-CasInstallation).Aumid -eq 'OpenAI.Codex_test!Main') 'Use manifest when Start fails'
+        function Get-AppxPackage($Name,$PackageTypeFilter,$ErrorAction) { $sample; $second }
+        $second=$sample.PSObject.Copy()
+        $second.PackageFullName='second'
+        Assert-Throws { Resolve-CasInstallation } 'INSTALL_MULTI' 'Reject multiple healthy packages'
+        $second.Status='Disabled'
+        Assert-Test ((Resolve-CasInstallation).Root -eq $testHome) 'Ignore unhealthy duplicate'
+        function Get-AppxPackage($Name,$PackageTypeFilter,$ErrorAction) { }
+        Assert-Throws { Resolve-CasInstallation } 'INSTALL_NONE' 'Report absent registration'
+        function Get-AppxPackage($Name,$PackageTypeFilter,$ErrorAction) { throw 'Unavailable' }
+        Assert-Throws { Resolve-CasInstallation } 'INSTALL_QUERY' 'Distinguish query failure'
+        $script:pollCount=0
+        $fake=[pscustomobject]@{Id=77;MainWindowHandle=[IntPtr]::new(1);Closed=$false}
+        $fake | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value { $this.Closed=$true; return $true }
+        function Get-CasProcesses($Installation) {
+            $script:pollCount++
+            if ($script:pollCount -eq 2) { $fake }
+        }
+        Stop-CasDesktop $result
+        Assert-Test ($fake.Closed -and $script:pollCount -eq 5) 'Recheck after an empty process scan'
+    }
+    # Exercise the real shutdown loop against synthetic process objects only.
+    & {
+        $install=[pscustomobject]@{Root='C:\Apps\Codex'}
+        $target=[pscustomobject]@{
+            Id=77; StartTime=[datetime]'2025-01-01'; ProcessName='ChatGPT'
+            Path='C:\Apps\Codex\app\ChatGPT.exe'; MainWindowHandle=[IntPtr]::new(1)
+            Kills=0; Requests=0
+        }
+        $target | Add-Member ScriptMethod CloseMainWindow { $this.Requests++; return $true }
+        $target | Add-Member ScriptMethod Kill { $this.Kills++ }
+        function Get-CasProcesses($Installation) { $target }
+        Assert-Throws { Stop-CasDesktop $install -CloseDelay 1 } 'RUNNING' 'Normal timeout requires a force decision'
+        Assert-Test ($target.Requests -eq 1 -and $target.Kills -eq 0 -and $script:CasPackageOnly) 'Normal close never kills a stuck process'
+        $replacement=$target.PSObject.Copy()
+        $replacement.StartTime=$target.StartTime.AddSeconds(1)
+        $newProcess=$target.PSObject.Copy()
+        $newProcess.Id=78
+        $script:pollCount=0
+        function Get-CasProcesses($Installation) {
+            $script:pollCount++
+            if ($script:pollCount -eq 1) { $target }
+            if ($script:pollCount -eq 2) { $replacement; $newProcess }
+        }
+        Stop-CasDesktop $install -Force
+        Assert-Test ($target.Kills -eq 1) 'Force stops the previously approved instance'
+        Assert-Test ($replacement.Kills -eq 0 -and $newProcess.Kills -eq 0) 'Force skips reused PIDs and newly started processes'
+        Assert-Test ($script:pollCount -eq 5) 'Force waits for stable exit after replacement processes leave'
+        function Get-CasProcesses($Installation) { $replacement }
+        Assert-Throws { Stop-CasDesktop $install -Force } 'STILL_OPEN' 'An unapproved survivor blocks switching'
+        Assert-Test ($replacement.Kills -eq 0) 'Timeout does not extend approval to a replacement'
+        $script:CasApproved=@()
+        $script:CasPackageOnly=$false
+    }
     # Mock only OS app lifecycle. Switching uses real files and transactions.
     $script:FakeRunning=$false
     $script:FakeLaunch='success'
     $script:FakePolls=0
     $script:FakeStopCalls=0
-    function Stop-CasDesktop($Installation,[switch]$Force) { $script:FakeStopCalls++; $script:FakeRunning=$false }
+    function Stop-CasDesktop($Installation,[switch]$Force,[int]$CloseDelay=6) { $script:FakeStopCalls++; $script:FakeRunning=$false }
     function Start-CasDesktop($Installation) {
         if ($script:FakeLaunch -eq 'fail') { throw 'CAS|LAUNCH|Synthetic launch failure' }
         $script:FakeRunning=$true

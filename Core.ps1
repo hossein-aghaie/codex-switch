@@ -195,20 +195,88 @@ function Set-CasFileMode {
     Write-CasAtomic $script:CasConfig ([Text.UTF8Encoding]::new($false).GetBytes($updated))
 }
 
-function Find-CasInstallation {
-    $packages=@(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue)
-    if ($packages.Count -ne 1) { throw 'CAS|INSTALL|The OpenAI.Codex Windows app was not found uniquely. Install/open the official desktop app first.' }
-    $pkg=$packages[0]
-    $root=[string]$pkg.InstallLocation
-    $apps=@(Get-StartApps | Where-Object { $_.AppID.StartsWith(([string]$pkg.PackageFamilyName+'!'), [StringComparison]::OrdinalIgnoreCase) })
-    $aumid=''
-    if ($apps.Count -eq 1) { $aumid=[string]$apps[0].AppID }
-    else {
-        [xml]$manifest=[IO.File]::ReadAllText((Join-Path $root 'AppxManifest.xml'))
-        $app=@($manifest.SelectNodes('//*[local-name()="Applications"]/*[local-name()="Application"]') | Where-Object { $_.Executable -match '(?i)(chatgpt|codex)\.exe$' })
-        if ($app.Count -eq 1) { $aumid=[string]$pkg.PackageFamilyName+'!'+[string]$app[0].Id }
+function Find-CasInstallation([scriptblock]$ChooseEntry=$null, [switch]$PromptForEntry) {
+    for ($attempt=1; $attempt -le 3; $attempt++) {
+        try { return (Resolve-CasInstallation -ChooseEntry $ChooseEntry -PromptForEntry:$PromptForEntry) }
+        catch {
+            if ($attempt -eq 3 -or $_.Exception.Message -notlike 'CAS|INSTALL_*') { throw }
+            Wait-Cas (500*$attempt)
+        }
     }
-    if (-not $aumid) { throw 'CAS|INSTALL|The desktop launch entry is ambiguous. No account was changed.' }
+}
+
+function Resolve-CasInstallation([scriptblock]$ChooseEntry=$null, [switch]$PromptForEntry) {
+    try {
+        $packages=@(Get-AppxPackage -Name 'OpenAI.Codex' -PackageTypeFilter Main -ErrorAction Stop)
+        if (!$packages.Count) {
+            $packages=@(Get-AppxPackage -PackageTypeFilter Main -ErrorAction Stop | Where-Object { $_.Name -ieq 'OpenAI.Codex' })
+        }
+    } catch { throw ('CAS|INSTALL_QUERY|'+$_.Exception.HResult) }
+    if (!$packages.Count) { throw 'CAS|INSTALL_NONE|0' }
+    $valid=@($packages | Where-Object {
+        $_.PackageFamilyName -like 'OpenAI.Codex_*' -and $_.InstallLocation -and
+        [IO.Directory]::Exists($_.InstallLocation) -and [string]$_.Status -eq 'Ok'
+    } | Sort-Object PackageFullName -Unique)
+    if (!$valid.Count) { throw 'CAS|INSTALL_PATH|No healthy package' }
+    if ($valid.Count -ne 1) { throw ('CAS|INSTALL_MULTI|'+$valid.Count) }
+    $pkg=$valid[0]
+    $root=[string]$pkg.InstallLocation
+    $prefix=[string]$pkg.PackageFamilyName+'!'
+    $labels=@{}
+    $ids=@()
+    try {
+        $ids=@(Get-StartApps -ErrorAction Stop | ForEach-Object {
+            $id=[string]$_.AppID
+            if ($id.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -and $id.Length -gt $prefix.Length) {
+                $labels[$id]=if ($_.PSObject.Properties['Name']) { ([string]$_.Name).Trim() } else { '' }
+                $id
+            }
+        } | Sort-Object -Unique)
+    } catch { $ids=@(); $labels=@{} }
+    if ($ids.Count -ne 1) {
+        try {
+            [xml]$manifest=Get-AppxPackageManifest -Package $pkg.PackageFullName -ErrorAction Stop
+        } catch {
+            try { [xml]$manifest=[IO.File]::ReadAllText((Join-Path $root 'AppxManifest.xml')) }
+            catch { throw 'CAS|INSTALL_MANIFEST|Unavailable' }
+        }
+        $options=@($manifest.SelectNodes('//*[local-name()="Applications"]/*[local-name()="Application"]') | ForEach-Object {
+            $exe=$_.GetAttribute('Executable')
+            $id=$_.GetAttribute('Id')
+            if ($id -and $exe -match '(?i)(^|[\\/])(chatgpt|codex)\.exe$' -and $exe -notmatch '(?i)(^|[\\/])resources[\\/]') {
+                $full=$prefix+$id
+                [pscustomobject]@{Aumid=$full; Id=$id; Exe=$exe; Label=[string]$labels[$full]}
+            }
+        } | Sort-Object Aumid -Unique)
+        if ($options.Count -gt 1) {
+            $listed=@($options | Where-Object { $ids -contains $_.Aumid })
+            if ($listed.Count) { $options=$listed }
+        }
+        if ($options.Count -gt 1) {
+            $named=@($options | Where-Object { $_.Label -ieq 'Codex' -or $_.Label -ieq 'OpenAI Codex' })
+            if ($named.Count -eq 1) { $options=$named }
+        }
+        # Both registered entries share one binary. Match the complete pair, never sort by launch priority.
+        if ($options.Count -eq 2 -and $pkg.PackageFamilyName -ieq 'OpenAI.Codex_2p2nqsd0c76g0') {
+            $primary=@($options | Where-Object {
+                $_.Id -ieq 'App' -and $_.Label -ieq 'ChatGPT' -and $_.Exe.Replace('\','/') -ieq 'app/ChatGPT.exe'
+            })
+            $alternate=@($options | Where-Object {
+                $_.Id -ieq 'Skydive' -and $_.Label -ieq 'Skydive' -and $_.Exe.Replace('\','/') -ieq 'app/ChatGPT.exe'
+            })
+            if ($primary.Count -eq 1 -and $alternate.Count -eq 1 -and !$PromptForEntry) {
+                $options=$primary
+            }
+        }
+        if ($options.Count -gt 1 -and $ChooseEntry) {
+            $choice=& $ChooseEntry $options $pkg.PackageFullName
+            $options=@($options | Where-Object { $_.Aumid -eq $choice })
+            if ($options.Count -ne 1) { throw 'CAS|CANCELLED|No selection' }
+        }
+        $ids=@($options | ForEach-Object { $_.Aumid })
+    }
+    if ($ids.Count -ne 1) { throw ('CAS|INSTALL_ENTRY|'+$ids.Count) }
+    $aumid=$ids[0]
     $cli=''
     foreach ($relative in @('app\resources\codex.exe','resources\codex.exe','codex.exe')) {
         $candidate=Join-Path $root $relative
@@ -221,9 +289,20 @@ function Find-CasInstallation {
     return [pscustomobject]@{ Root=$root; Aumid=$aumid; Cli=$cli }
 }
 
+function Test-CasChromeHost([string]$Name, [string]$Path, [string]$PackageRoot) {
+    if ($Name -ine 'extension-host' -or !$PackageRoot -or !$Path) { return $false }
+    $base=$PackageRoot.Replace('/','\').TrimEnd('\')+'\app\resources\plugins\openai-bundled\plugins\chrome\extension-host\windows\'
+    $file=$Path.Replace('/','\')
+    foreach ($arch in @('x64','arm64','x86')) {
+        if ($file -ieq ($base+$arch+'\extension-host.exe')) { return $true }
+    }
+    return $false
+}
+
 function Test-CasProcess([string]$Name, [string]$Path, [string]$PackageRoot, [string]$Cli) {
     if ($Name -ieq 'codex-windows-sandbox-service') { return $false }
     if (-not $Path) { return $false }
+    if (Test-CasChromeHost $Name $Path $PackageRoot) { return $false }
     $underPackage=$Path.StartsWith(($PackageRoot.TrimEnd('\')+'\'), [StringComparison]::OrdinalIgnoreCase)
     $isCli=($Cli -and [string]::Equals($Path,$Cli,[StringComparison]::OrdinalIgnoreCase))
     $extensionCli=($Name -ieq 'codex' -and $Path -match '(?i)\\\.vscode(?:-insiders)?\\extensions\\openai\.chatgpt-[^\\]+\\')
@@ -240,6 +319,9 @@ function Get-CasProcesses($Installation) {
         } catch { continue }
         $path=''
         try { $path=[string]$process.Path } catch { }
+        if (-not $path) {
+            try { if ($process.HasExited) { continue } } catch { }
+        }
         if (Test-CasProcess $name $path $Installation.Root $Installation.Cli) { Write-Output $process }
         elseif ($path -and $name -ieq 'codex') {
             throw ('CAS|EXTERNALCLI|Another Codex CLI installation is running, PID='+$process.Id+'. Close its terminal before switching. It will not be terminated automatically.')
@@ -255,27 +337,83 @@ function Wait-Cas([int]$Milliseconds) {
     while ([DateTime]::UtcNow -lt $deadline) { & $script:CasPump; Start-Sleep -Milliseconds 80 }
 }
 
-function Stop-CasDesktop($Installation, [switch]$Force) {
+function Get-CasCloseDelay {
+    try {
+        $raw=[IO.File]::ReadAllText((Join-Path $script:CasVault 'close-delay.txt'))
+        if ($raw -cmatch '^(?:[1-9]|[1-5][0-9]|60)$') { return [int]$raw }
+    } catch { }
+    return 6
+}
+
+function Set-CasCloseDelay([ValidateRange(1,60)][int]$Seconds) {
+    Write-CasAtomic (Join-Path $script:CasVault 'close-delay.txt') ([Text.Encoding]::ASCII.GetBytes([string]$Seconds))
+}
+
+function Get-CasAutoClose {
+    try { return ([IO.File]::ReadAllText((Join-Path $script:CasVault 'auto-close.txt')) -ceq 'enabled') }
+    catch { return $false }
+}
+
+function Set-CasAutoClose([bool]$Enabled) {
+    $file=Join-Path $script:CasVault 'auto-close.txt'
+    if ($Enabled) { Write-CasAtomic $file ([Text.Encoding]::ASCII.GetBytes('enabled')) }
+    else { [IO.File]::Delete($file) }
+}
+
+function Test-CasAutoCloseScope($Processes,[string]$Root) {
+    if (!$Root -or !$Processes.Count) { return $false }
+    $prefix=$Root.TrimEnd('\')+'\'
+    foreach ($item in $Processes) {
+        try {
+            if (!$item.Path -or !$item.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { return $false }
+        } catch { return $false }
+    }
+    return $true
+}
+
+function Stop-CasDesktop($Installation, [switch]$Force, [ValidateRange(1,60)][int]$CloseDelay=6) {
+    # Forced shutdown starts immediately and has its own verification timeout.
+    $timeout=if ($Force) { 6 } else { $CloseDelay }
+    $deadline=[DateTime]::UtcNow.AddSeconds($timeout)
+    $requested=@{}
+    $empty=0
+    do {
+        try { $processes=@(Get-CasProcesses $Installation) }
+        catch {
+            if ($_.Exception.Message -notlike 'CAS|UNKNOWNPROCESS|*' -or [DateTime]::UtcNow -ge $deadline) { throw }
+            $empty=0
+            Wait-Cas 250
+            continue
+        }
+        if (!$processes.Count) {
+            $empty++
+            if ($empty -ge 3) { return }
+        } else {
+            $empty=0
+            foreach ($process in $processes) {
+                try {
+                    if ($Force) {
+                        $key=([string]$process.Id+'-'+$process.StartTime.Ticks)
+                        if ($script:CasApproved -contains $key) { $process.Kill() }
+                    } elseif (!$requested.ContainsKey($process.Id) -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
+                        if ($process.CloseMainWindow()) { $requested[$process.Id]=$true }
+                    }
+                } catch { }
+            }
+        }
+        Wait-Cas 250
+    } while ([DateTime]::UtcNow -lt $deadline)
     $processes=@(Get-CasProcesses $Installation)
-    foreach ($process in $processes) { try { if ($process.MainWindowHandle -ne [IntPtr]::Zero) { $null=$process.CloseMainWindow() } } catch { } }
-    $deadline=[DateTime]::UtcNow.AddSeconds(10)
-    while ([DateTime]::UtcNow -lt $deadline) {
+    if (!$processes.Count) {
+        Wait-Cas 500
         $processes=@(Get-CasProcesses $Installation)
-        if ($processes.Count -eq 0) { return }
-        Wait-Cas 200
+        if (!$processes.Count) { return }
     }
-    if (-not $Force) {
-        $names=($processes | ForEach-Object { $_.ProcessName+' PID='+$_.Id }) -join ', '
-        throw ('CAS|RUNNING|'+$names)
-    }
-    # Revalidate paths for every pass; never stop arbitrary ChatGPT processes.
-    for ($attempt=0; $attempt -lt 20; $attempt++) {
-        $processes=@(Get-CasProcesses $Installation)
-        if ($processes.Count -eq 0) { return }
-        foreach ($process in $processes) { try { $process.Kill() } catch { } }
-        Wait-Cas 200
-    }
-    throw 'CAS|RUNNING|Some verified Codex processes could not be closed. No account was changed.'
+    if ($Force) { throw 'CAS|STILL_OPEN|Close the remaining apps manually.' }
+    $script:CasPackageOnly=Test-CasAutoCloseScope $processes $Installation.Root
+    $script:CasApproved=@($processes | ForEach-Object { [string]$_.Id+'-'+$_.StartTime.Ticks })
+    $names=($processes | ForEach-Object { $_.ProcessName+' PID='+$_.Id }) -join ', '
+    throw ('CAS|RUNNING|'+$names)
 }
 
 function Start-CasDesktop($Installation) {
@@ -389,7 +527,7 @@ function Complete-CasPendingWithCurrent {
     return $current
 }
 
-function Invoke-CasSwitch([int]$Slot, $Installation, [switch]$Force) {
+function Invoke-CasSwitch([int]$Slot, $Installation, [switch]$Force, [ValidateRange(1,60)][int]$CloseDelay=6) {
     $path=Get-CasSlotPath $Slot
     if (-not [IO.File]::Exists($path)) { throw 'CAS|EMPTY|Add this account before switching.' }
     $null=Get-CasAccount (Read-CasSecret $path)
@@ -399,7 +537,7 @@ function Invoke-CasSwitch([int]$Slot, $Installation, [switch]$Force) {
     if ([IO.File]::Exists($script:CasConfig)) { $text=[IO.File]::ReadAllText($script:CasConfig) }
     $null=ConvertTo-CasFileConfig $text
     & $script:CasReport 'Closing Codex...'
-    Stop-CasDesktop $Installation -Force:$Force
+    Stop-CasDesktop $Installation -Force:$Force -CloseDelay $CloseDelay
     # Capture the latest refresh token after the app has stopped writing.
     Sync-CasLive
     $next=Read-CasSecret $path

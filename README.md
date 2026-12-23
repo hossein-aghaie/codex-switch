@@ -17,6 +17,8 @@
 3. اگر نشست فعلی درست نمایش داده می‌شود، «ذخیره نشست فعلی» را بزن. برای حساب‌های دیگر، «+ افزودن حساب» را بزن و ورود رسمی را کامل کن.
 4. برای جابه‌جایی، کارهای باز را ذخیره کن و دکمهٔ آبی «سوییچ به این حساب» را در ردیف حساب موردنظر بزن؛ برنامه Codex را می‌بندد و دوباره باز می‌کند. «ورود - در صورت منقضی شدن» فقط برای نشست منقضی یا خراب همان حساب است. حساب‌های خارج از صفحه با دکمه‌های «قبلی» و «بعدی» دیده می‌شوند.
 
+«بستن اجباری خودکار» به‌صورت پیش‌فرض خاموش است. مهلت خروج عادی از ۱ تا ۶۰ ثانیه تنظیم می‌شود و در ابتدا ۶ ثانیه است. با روشن کردن این گزینه، اگر فقط پردازش‌های همین نصب باقی بمانند، پس از این مهلت بدون پرسش دوم بسته می‌شوند. کارهای ذخیره‌نشده ممکن است از دست بروند.
+
 اگر سوییچی نیمه‌تمام بماند، برنامه دو راه نشان می‌دهد: «ادامه با حساب فعلی» پس از بررسی حساب در خود Codex، بدون بستن آن؛ یا «بازگشت به قبل» که Codex را می‌بندد و فایل‌های قبلی را بازیابی می‌کند. توضیح در [راهنمای فارسی](README-fa.md) آمده است. وضعیت هر چند ثانیه خودکار به‌روز می‌شود. تیک «ورود با کد دستگاه» فقط روش **افزودن حساب / ورود دوباره** را تغییر می‌دهد. دو پروفایل ذخیره‌شدهٔ نسخهٔ قبلی بدون جابه‌جایی فایل‌ها خوانده می‌شوند.
 
 ## ایمنی و وضعیت تست
@@ -32,6 +34,8 @@
 Codex Switch is an unofficial, local PowerShell/WPF utility for switching among multiple saved Codex sign-ins on Windows 11. Sign in to each account once through the official Codex flow; later switches reuse the local session while it remains valid. The app closes and reopens the detected desktop installation during a switch. Existing account 1 and 2 files remain in place.
 
 - Run `Start.cmd` after extracting the repository. No Python, Node.js, or administrator access is needed.
+- Automatic forced shutdown is off by default. Allow 1–60 seconds for normal exit (default 6). When enabled for a switch, it can close remaining processes without a second prompt if all belong to this installation. Save your work first.
+- Run `Diagnose.cmd` to check desktop registration and running processes without switching accounts.
 - Run `Test.cmd` for offline tests with synthetic accounts, or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-Core.ps1` in a terminal.
 - Saved account snapshots use Windows DPAPI for the current user. The active Codex `auth.json` is still sensitive plaintext.
 - An interrupted switch offers **Keep current account** without closing Codex when the saved local identity matches, or **Restore previous state**, which closes Codex and restores the previous auth and config. Confirm the account inside Codex before keeping it. Completed switches cannot be undone from the UI.
