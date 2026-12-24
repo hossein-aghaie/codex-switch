@@ -18,7 +18,7 @@ jobs:
         shell: powershell
         run: |
           $failed = $false
-          foreach ($file in @('Core.ps1', 'Codex-Switch.ps1', 'Test-Core.ps1', 'Diagnose.ps1')) {
+          foreach ($file in @('Core.ps1', 'Codex-Switch.ps1', 'Test-Core.ps1', 'Diagnose.ps1', 'Backup.ps1', 'BackupWindow.ps1')) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors) | Out-Null

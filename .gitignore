@@ -1,4 +1,5 @@
 # Local Codex credentials and switcher state must never enter the repository.
+/Data/
 auth.json
 *.dpapi
 pending
@@ -9,6 +10,9 @@ CodexLocalSwitcher/
 
 # Local archives and editor/OS noise.
 *.zip
+*.casbackup
+*.casbackup.*.partial
+*.restoring-*/
 *.log
 .vscode/
 .idea/

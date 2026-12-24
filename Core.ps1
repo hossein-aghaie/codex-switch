@@ -23,18 +23,92 @@ function Set-CasPrivateDirectory([string]$Path) {
     else { $directory.SetAccessControl($security) }
 }
 
-function Initialize-Cas([string]$HomePath, [string]$VaultPath) {
+function Get-CasDataVault {
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $base=Join-Path $script:CasDataRoot 'Vaults'
+    $shared=Join-Path $base $sid
+    Assert-CasPlainPath $shared
+    if ([IO.Directory]::Exists($shared) -or ![IO.Directory]::Exists($base)) { return $shared }
+    # Pin a single legacy folder by its existing name. No account files are moved.
+    $pin=Join-Path $base "$sid.home"
+    Assert-CasPlainPath $pin
+    if ([IO.File]::Exists($pin)) {
+        $key=[IO.File]::ReadAllText($pin)
+        if ($key -notmatch '^[A-F0-9]{16}\z' -or ![IO.Directory]::Exists((Join-Path $base "$sid-$key"))) { throw 'CAS|IMPORT|Missing pinned vault' }
+        return Join-Path $base "$sid-$key"
+    }
+    $legacy=@([IO.Directory]::GetDirectories($base,"$sid-*") | Where-Object {
+        [IO.Path]::GetFileName($_) -match "^$sid-[A-F0-9]{16}$"
+    })
+    if (!$legacy.Count) { return $shared }
+    $current=(Get-CasHash $script:CasHome.ToLowerInvariant()).Substring(0,16)
+    $preferred=Join-Path $base "$sid-$current"
+    $populated=@(foreach ($dir in $legacy) {
+        Assert-CasPlainPath $dir
+        if ([IO.Directory]::GetFiles($dir,'account-*.dpapi').Length -or [IO.File]::Exists((Join-Path $dir 'pending'))) { $dir }
+    })
+    if ($populated.Count -eq 1) { $preferred=$populated[0] }
+    elseif ($populated.Count -gt 1 -and $preferred -notin $populated) { throw 'CAS|MULTIVAULT|Ambiguous legacy vaults' }
+    elseif ($preferred -notin $legacy) { return $shared }
+    $key=$preferred.Substring($preferred.Length-16)
+    if ([IO.File]::Exists((Join-Path $preferred 'pending')) -and $key -ne $current) { throw 'CAS|OTHERHOME|Pending switch' }
+    $tmp=$pin+'.'+[guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText($tmp,$key)
+    [IO.File]::Move($tmp,$pin)
+    return $preferred
+}
+
+function Copy-CasLegacyVault([string]$Source,[string]$Destination) {
+    if ([IO.Directory]::Exists($Destination) -or ![IO.Directory]::Exists($Source)) { return }
+    $lock=$null
+    try {
+        $lockPath=Join-Path $Source 'switcher.lock'
+        if ([IO.File]::Exists($lockPath)) {
+            try { $lock=[IO.File]::Open($lockPath,'Open','Read','None') }
+            catch { throw 'CAS|LOCK|Legacy switcher is open.' }
+        }
+        $stage=$Destination+'.import-'+[guid]::NewGuid().ToString('N')
+        Set-CasPrivateDirectory $stage
+        foreach ($file in [IO.DirectoryInfo]::new($Source).GetFiles()) {
+            if ($file.Name -notmatch '^(account-[1-9]\d*\.dpapi|transaction\.dpapi|pending|auto-close\.txt|close-delay\.txt)$') { continue }
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'CAS|IMPORT|Unexpected link' }
+            $copy=Join-Path $stage $file.Name
+            [IO.File]::Copy($file.FullName,$copy,$false)
+            if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) { throw 'CAS|IMPORT|Copy mismatch' }
+            if ($file.Name -like 'account-*.dpapi') { $null=Get-CasAccount (Read-CasSecret $copy) }
+        }
+        [IO.Directory]::Move($stage,$Destination)
+    } finally { if ($lock) { $lock.Dispose() } }
+}
+
+function Initialize-Cas([string]$HomePath, [string]$VaultPath, [string]$DataRoot='') {
     $script:CasHome = [IO.Path]::GetFullPath($HomePath).TrimEnd([IO.Path]::DirectorySeparatorChar)
     $script:CasAuth = Join-Path $script:CasHome 'auth.json'
     $script:CasConfig = Join-Path $script:CasHome 'config.toml'
+    $script:CasAutoWarning=$false
+    $script:CasDataRoot=if ($DataRoot) { $DataRoot } elseif ($VaultPath) { Join-Path $VaultPath 'Data' } else { Join-Path $PSScriptRoot 'Data' }
     if (-not $VaultPath) {
         $homeHash = (Get-CasHash $script:CasHome.ToLowerInvariant()).Substring(0,16)
-        $VaultPath = Join-Path $env:LOCALAPPDATA "CodexLocalSwitcher\$homeHash"
+        $VaultPath=Get-CasDataVault
+        Assert-CasPlainPath $VaultPath
+        Copy-CasLegacyVault (Join-Path $env:LOCALAPPDATA "CodexLocalSwitcher\$homeHash") $VaultPath
     }
     $script:CasVault = [IO.Path]::GetFullPath($VaultPath)
+    $pendingFile=Join-Path $script:CasVault 'pending'
     Set-CasPrivateDirectory $script:CasVault
     try { $script:CasLock = [IO.File]::Open((Join-Path $script:CasVault 'switcher.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch { throw 'CAS|LOCK|Close the older switcher or the other copy of this window.' }
+    if ([IO.File]::Exists($pendingFile)) {
+        try {
+            $current=(Get-CasHash $script:CasHome.ToLowerInvariant()).Substring(0,16)
+            $marker=[IO.File]::ReadAllText($pendingFile)
+            if ($marker -eq [string][char]1) {
+                if ($script:CasVault -match '-([0-9A-F]{16})$' -and $Matches[1] -ne $current) { throw 'CAS|OTHERHOME|Pending switch' }
+                Write-CasAtomic $pendingFile ([Text.Encoding]::ASCII.GetBytes($current))
+            }
+            elseif ($marker -ne $current) { throw 'CAS|OTHERHOME|Pending switch' }
+        } catch { Close-Cas; throw }
+    }
     $script:CasPump = { }
     $script:CasReport = { param($Message) }
 }
@@ -125,7 +199,16 @@ function Read-CasLive {
     return ,$bytes
 }
 
-function Save-CasAccount([int]$Slot, [byte[]]$Bytes) {
+function Invoke-CasAutoBackup {
+    $script:CasAutoWarning=$false
+    try {
+        if ([IO.File]::Exists((Join-Path $script:CasVault 'recovery.dpapi'))) {
+            $null=Update-CasAccountBackup
+        }
+    } catch { $script:CasAutoWarning=$true }
+}
+
+function Save-CasAccount([int]$Slot, [byte[]]$Bytes, [switch]$DeferBackup) {
     $incoming = Get-CasAccount $Bytes
     $target = Get-CasSlotPath $Slot
     if ([IO.File]::Exists($target)) {
@@ -139,6 +222,7 @@ function Save-CasAccount([int]$Slot, [byte[]]$Bytes) {
         if ($other.Id -eq $incoming.Id) { throw 'CAS|DUPLICATE|This account is already saved. Select its existing row.' }
     }
     Save-CasSecret $target $Bytes
+    if (!$DeferBackup) { Invoke-CasAutoBackup }
     return $incoming
 }
 
@@ -479,7 +563,7 @@ function Sync-CasLive {
         }
     }
     if (-not $matched) {
-        $null=Save-CasAccount (Get-CasNextSlot) $bytes
+        $null=Save-CasAccount (Get-CasNextSlot) $bytes -DeferBackup
     }
 }
 
@@ -488,7 +572,8 @@ function Backup-CasTransaction {
     if ($record.AuthExists) { $record.Auth=[Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasAuth)) }
     if ($record.ConfigExists) { $record.Config=[Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasConfig)) }
     Save-CasSecret (Join-Path $script:CasVault 'transaction.dpapi') ([Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json -Compress)))
-    Write-CasAtomic (Join-Path $script:CasVault 'pending') ([byte[]]@(1))
+    $homeKey=(Get-CasHash $script:CasHome.ToLowerInvariant()).Substring(0,16)
+    Write-CasAtomic (Join-Path $script:CasVault 'pending') ([Text.Encoding]::ASCII.GetBytes($homeKey))
 }
 
 function Restore-CasTransaction {
@@ -558,13 +643,15 @@ function Invoke-CasSwitch([int]$Slot, $Installation, [switch]$Force, [ValidateRa
         Save-CasSecret $path $after
         [IO.File]::Delete((Join-Path $script:CasVault 'pending'))
         try { [IO.File]::Delete((Join-Path $script:CasVault 'transaction.dpapi')) } catch { }
-        return $target
     } catch {
         $originalError=$_
         try { Stop-CasDesktop $Installation; Restore-CasTransaction }
         catch { throw 'CAS|ROLLBACK|Switch failed and recovery needs attention. Close Codex and use Restore. The encrypted previous state is preserved.' }
         throw $originalError
     }
+    # Never enter rollback for a portable backup failure.
+    Invoke-CasAutoBackup
+    return $target
 }
 
 function Start-CasLoginProcess([string]$Cli, [string]$LoginHome, [string]$ErrorPath, [switch]$DeviceCode) {

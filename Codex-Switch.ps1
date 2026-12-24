@@ -13,17 +13,22 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 try {
     if ($env:OS -ne 'Windows_NT') { throw 'Windows 11 is required.' }
     . (Join-Path $PSScriptRoot 'Core.ps1')
+    . (Join-Path $PSScriptRoot 'Backup.ps1')
+    . (Join-Path $PSScriptRoot 'BackupWindow.ps1')
     Initialize-Cas $CodexHome $VaultPath
 } catch {
     $message='Could not start Codex Switch. Close any old switcher window, extract the entire ZIP, and run Start.cmd again.'
     if ($_.Exception.Message -like 'CAS|LOCK|*') { $message='Another switcher is open. Close the old switcher first.' }
+    elseif ($_.Exception.Message -like 'CAS|OTHERHOME|*') { $message='سوییچی در مسیر قبلی کدکس نیمه‌تمام مانده است. ابتدا با مسیر قبلی آن را بازیابی کن.' }
+    elseif ($_.Exception.Message -like 'CAS|MULTIVAULT|*') { $message='چند فهرست حساب قدیمی پیدا شد. برنامه را با مسیر قبلی کدکس اجرا کن تا همان فهرست حفظ شود.' }
+    elseif ($_.Exception.Message -like 'CAS|IMPORT|*' -or $_.Exception.Message -like 'CAS|FORMAT|*') { $message='کپی حساب‌های قبلی تأیید نشد. فایل‌های قبلی در جای خود مانده‌اند.' }
     $null=[Windows.MessageBox]::Show($message,'Codex Switch','OK','Error')
     exit 1
 }
 
 [xml]$xaml=@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
- xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Codex Switch v0.2.0 · حساب‌های محلی"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Codex Switch v0.3.0 · حساب‌های محلی"
  Width="900" Height="630" MinWidth="680" MinHeight="540" WindowStartupLocation="CenterScreen"
  Background="#0C1221" Foreground="#ECF2FF" FontFamily="Segoe UI" FontSize="14"
  UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
@@ -49,7 +54,7 @@ try {
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <Grid Grid.Row="0" Margin="0,0,0,12">
    <StackPanel Orientation="Horizontal"><TextBlock Text="Codex Switch" FontSize="23" FontWeight="SemiBold"/><TextBlock Text="  ·  حساب‌های محلی" Foreground="#90A3C4" FontSize="14" VerticalAlignment="Bottom"/></StackPanel>
-   <TextBlock Text="●  رمزگذاری‌شده در ویندوز" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#81D9B3" FontSize="11"/>
+   <Button x:Name="BackupButton" Content="پشتیبان‌گیری و بازیابی" HorizontalAlignment="Right" Padding="12,4" MinHeight="30"/>
   </Grid>
   <Border Grid.Row="1" Background="#162238" BorderBrush="#2A3B59" BorderThickness="1" CornerRadius="12" Padding="12" Margin="0,0,0,12">
    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -134,6 +139,7 @@ try {
         }
     })
     $script:Busy=$false
+    $script:OfferedBackup=$false
     $script:StatusIsError=$false
     $script:Installation=$null
     $script:Page=if ($PreviewImage) { [Math]::Max(0,$PreviewPage) } else { 0 }
@@ -362,6 +368,14 @@ try {
     }
 
     function Invoke-UiSwitch([int]$Slot) {
+        if ($script:Busy) { return }
+        if (!$script:OfferedBackup -and ![IO.File]::Exists((Join-Path $script:CasVault 'recovery.dpapi'))) {
+            $script:OfferedBackup=$true
+            $script:Busy=$true
+            try { Show-CasBackupWindow $window -Setup }
+            catch { $script:Ui.StatusText.Text='پنجرهٔ پشتیبان باز نشد. دوباره تلاش کن.'; return }
+            finally { $script:Busy=$false }
+        }
         $delaySeconds=$script:Ui.CloseDelay.SelectedIndex+1
         $automatic=[bool]$script:Ui.AutoClose.IsChecked
         $notice='کارهای باز را ذخیره کرده‌ای؟ کدکس و پنجره‌های ChatGPT همین نصب بسته می‌شوند و کدکس با حساب انتخابی باز می‌شود.'
@@ -375,7 +389,20 @@ try {
             $installation=Get-UiInstallation
             $account=Invoke-CasSwitch $Slot $installation -Force:$Force -CloseDelay $delaySeconds
             $script:Ui.StatusText.Text='حساب انتخاب شد: '+$account.Email+' · حساب نمایش‌داده‌شده داخل کدکس را هم بررسی کن.'
+            if ($script:CasAutoWarning) {
+                $script:StatusIsError=$true
+                $script:Ui.StatusText.Text='سوییچ انجام شد اما پشتیبان حساب‌ها به‌روز نشد. فضای آزاد و تنظیم رمز بازیابی را بررسی کن.'
+            } elseif (![IO.File]::Exists((Join-Path $script:CasVault 'recovery.dpapi'))) {
+                $script:Ui.StatusText.Text='سوییچ انجام شد. برای پشتیبان خودکار، در بخش پشتیبان‌گیری رمز بازیابی تعیین کن.'
+            }
         }
+    }
+    function Show-CasSaveStatus([string]$Message) {
+        if ($script:CasAutoWarning) {
+            $script:StatusIsError=$true
+            $Message='حساب ذخیره شد اما پشتیبان خودکار به‌روز نشد. فضای آزاد و سلامت فایل پشتیبان را بررسی کن.'
+        }
+        $script:Ui.StatusText.Text=$Message
     }
     function Invoke-UiLogin([int]$Slot, [switch]$Existing) {
         Invoke-CasUiAction {
@@ -384,7 +411,7 @@ try {
             $account=Add-CasLogin $Slot (Get-UiInstallation) -DeviceCode:([bool]$script:Ui.DeviceCode.IsChecked)
             $script:AutoSized=$false
             $script:Page=[int][Math]::Floor((@((Get-CasStatus).Slots).Count-1)/$script:PageSize)
-            $script:Ui.StatusText.Text='ورود حساب ذخیره شد: '+$account.Email+' · برای استفاده، «سوییچ به این حساب» را بزن.'
+            Show-CasSaveStatus ('ورود حساب ذخیره شد: '+$account.Email+' · برای استفاده، «سوییچ به این حساب» را بزن.')
         }
     }
     function Invoke-UiImport([int]$Slot) {
@@ -397,11 +424,18 @@ try {
                 $null=Save-CasAccount $Slot $bytes
                 $script:AutoSized=$false
                 $script:Page=[int][Math]::Floor((@((Get-CasStatus).Slots).Count-1)/$script:PageSize)
-                $script:Ui.StatusText.Text='ذخیره شد: '+$account.Email
+                Show-CasSaveStatus ('ذخیره شد: '+$account.Email)
             }
         }
     }
 
+    $window.FindName('BackupButton').Add_Click({
+        if ($script:Busy) { return }
+        $script:Busy=$true
+        try { Show-CasBackupWindow $window }
+        catch { $script:Ui.StatusText.Text='پنجرهٔ پشتیبان باز نشد. کامل بودن فایل‌های برنامه را بررسی کن.' }
+        finally { $script:Busy=$false; $script:ListKey=''; $script:AutoSized=$false; Update-CasUi }
+    })
     $script:Ui.AddButton.Add_Click({ Invoke-UiLogin (Get-CasNextSlot) })
     $script:Ui.SaveCurrentButton.Add_Click({
         $state=Get-CasStatus

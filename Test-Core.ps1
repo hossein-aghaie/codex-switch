@@ -38,6 +38,113 @@ $vault=Join-Path $testRoot 'vault'
 $null=[IO.Directory]::CreateDirectory($testHome)
 try {
     Initialize-Cas $testHome $vault
+    if ($env:OS -eq 'Windows_NT') {
+        . (Join-Path $PSScriptRoot 'Backup.ps1')
+        & {
+            function Assert-CasOffline { }
+            $oldLocal=$env:LOCALAPPDATA
+            try {
+                $env:LOCALAPPDATA=$testRoot
+                $sourceHome=Join-Path $testRoot 'source'
+                $script:OriginalHome=$script:CasHome
+                $script:OriginalVault=$script:CasVault
+                $script:CasHome=$sourceHome
+                $script:CasVault=Join-Path $testRoot 'source-vault'
+                $script:CasAuth=Join-Path $sourceHome 'auth.json'
+                $script:CasConfig=Join-Path $sourceHome 'config.toml'
+                $null=[IO.Directory]::CreateDirectory($script:CasVault)
+                $null=[IO.Directory]::CreateDirectory((Join-Path $sourceHome 'sessions\year'))
+                $null=Save-CasAccount 2 (New-TestAuth 'test' 'old')
+                $null=Save-CasAccount 4 (New-TestAuth 'second')
+                [IO.File]::WriteAllText($script:CasConfig,'cli_auth_credentials_store = "file"')
+                [IO.File]::WriteAllBytes($script:CasAuth,(New-TestAuth 'test' 'latest'))
+                [IO.File]::SetLastWriteTimeUtc((Get-CasSlotPath 2),[datetime]::UtcNow.AddMinutes(-2))
+                $rel='sessions\year\sample.jsonl'
+                $chat=Join-Path $sourceHome $rel
+                [IO.File]::WriteAllText($chat,('sample transcript'*35000))
+                $file=Join-Path $testRoot 'demo.casbackup'
+                $pass='abc12'
+                $rejected=$false
+                try { $null=New-CasPortableBackup $file 'abcd' } catch { $rejected=$_.Exception.Message -eq 'CAS_PASSWORD' }
+                Assert-Test ($rejected -and !(Test-Path $file)) 'Reject four characters before writing a backup'
+                $target=Join-Path $testRoot 'new-home'
+                $summary=New-CasPortableBackup $file $pass
+                Assert-Test ($summary.Accounts -eq 2 -and $summary.Files -eq 1) 'Export only saved accounts and chat data'
+                $rejected=$false
+                try { Restore-CasPortableBackup $file 'wrong' $target } catch { $rejected=$true }
+                Assert-Test ($rejected -and !(Test-Path $target)) 'Wrong password creates no destination'
+                $originalVault=$script:CasVault
+                $script:CasVault=Join-Path $testRoot 'fresh-user'
+                Set-CasPrivateDirectory $script:CasVault
+                $result=Restore-CasPortableBackup $file $pass $target
+                $restored=Get-CasSlotPath 2
+                Assert-Test (Test-Path (Join-Path $script:CasVault 'recovery.dpapi')) 'Full restore preserves automatic backup setup under the new Windows identity'
+                Assert-Test ($result.Accounts -eq 2 -and [Text.Encoding]::UTF8.GetString((Read-CasSecret $restored)).Contains('latest')) 'Reprotect latest session for the new home'
+                Assert-Test ((Get-FileHash $chat).Hash -eq (Get-FileHash (Join-Path $target $rel)).Hash -and !(Test-Path (Join-Path $target 'auth.json'))) 'Restore multi-block transcript without active credentials'
+                $script:CasVault=$originalVault
+                Assert-Test ([Text.Encoding]::UTF8.GetString((Read-CasSecret (Get-CasSlotPath 2))).Contains('old')) 'Backup leaves source vault intact'
+                $custom=Get-CasChatDestination $testRoot
+                $null=[IO.Directory]::CreateDirectory($custom)
+                $existing=Join-Path $custom 'auth.json'
+                [IO.File]::WriteAllText($existing,'do not replace')
+                $savedHash=(Get-FileHash (Get-CasSlotPath 2)).Hash
+                $chats=Restore-CasPortableBackup $file $pass $custom
+                Assert-Test ($chats.Preserved -and !$chats.Accounts -and (Get-FileHash (Get-CasSlotPath 2)).Hash -eq $savedHash -and (Test-Path (Join-Path $custom $rel)) -and [IO.File]::ReadAllText($existing) -eq 'do not replace') 'Restore chats after accounts without replacing slots or active login'
+                $profileBefore=$env:USERPROFILE
+                try {
+                    $env:USERPROFILE=$testRoot
+                    $default=Get-CasChatDestination
+                    $null=Restore-CasPortableBackup $file $pass $default -ChatsOnly
+                    Assert-Test (Test-Path (Join-Path $testRoot ".codex\$rel")) 'Default restore uses the Windows profile'
+                } finally { $env:USERPROFILE=$profileBefore }
+                $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                $legacy=Join-Path $script:CasDataRoot ('Vaults\'+$sid+'-'+(Get-CasHash $sourceHome.ToLowerInvariant()).Substring(0,16))
+                Copy-CasLegacyVault $originalVault $legacy
+                $firstVault=Get-CasDataVault
+                $script:CasHome=$custom
+                Assert-Test ($firstVault -eq $legacy -and (Get-CasDataVault) -eq $legacy) 'Account vault stays pinned when chat location changes'
+                $script:CasHome=$sourceHome
+                $migrated=Join-Path $testRoot 'migrated'
+                Copy-CasLegacyVault $script:CasVault $migrated
+                $oldSlot=Get-CasSlotPath 2
+                $copied=Join-Path $migrated 'account-2.dpapi'
+                Assert-Test ((Get-FileHash $oldSlot).Hash -eq (Get-FileHash $copied).Hash) 'Copy legacy encrypted files without changing bytes'
+                Save-CasSecret $copied (New-TestAuth 'test' 'changed')
+                Copy-CasLegacyVault $script:CasVault $migrated
+                Assert-Test ([Text.Encoding]::UTF8.GetString((Read-CasSecret $copied)).Contains('changed')) 'Never reimport stale legacy slots'
+                $auto=Update-CasAccountBackup -NewPassword $pass
+                Assert-Test ((Get-CasRecovery).Password -ceq $pass) 'Recover protected backup setting without a prompt'
+                $blocked=$false
+                try { Restore-CasAccountBackup $auto $pass } catch { $blocked=$_.Exception.Message -eq 'CAS_OCCUPIED' }
+                Assert-Test $blocked 'Account-only recovery refuses occupied slots'
+                $sourceVault=$script:CasVault
+                $script:CasVault=Join-Path $testRoot 'clean-vault'
+                Set-CasPrivateDirectory $script:CasVault
+                $liveHash=(Get-FileHash $script:CasAuth).Hash
+                Assert-Test ((Restore-CasAccountBackup $auto $pass) -eq 2 -and ((Get-CasSlotNumbers) -join ',') -eq '2,4') 'Restore account-only backup into empty vault with original slots'
+                Assert-Test ((Get-FileHash $script:CasAuth).Hash -eq $liveHash -and (Get-CasRecovery).Password -ceq $pass) 'Restore remembers password and leaves active login intact'
+                $script:CasVault=$sourceVault
+                $rejected=$false
+                try { Restore-CasPortableBackup $file $pass $target } catch { $rejected=$_.Exception.Message -eq 'CAS_HISTORY' }
+                Assert-Test ($rejected -and (Test-Path $restored) -and (Get-FileHash $chat).Hash -eq (Get-FileHash (Join-Path $target $rel)).Hash) 'Never replace an existing chat history'
+                $copy=Restore-CasPortableBackup $file $pass ($target+'-chats') -ChatsOnly
+                Assert-Test ($copy.Accounts -eq 0 -and $copy.Files -eq 1) 'Chats-only restore skips account material'
+                $bad=[IO.File]::ReadAllBytes($file)
+                $bad[70]=$bad[70] -bxor 1
+                [IO.File]::WriteAllBytes($file+'.bad',$bad)
+                $rejected=$false
+                try { Restore-CasPortableBackup ($file+'.bad') $pass ($target+'-bad') } catch { $rejected=$true }
+                Assert-Test ($rejected -and !(Test-Path ($target+'-bad'))) 'Reject modified ciphertext'
+                Assert-Test (!(Test-CasChatFile 'sessions\..\auth.json') -and !(Test-CasChatFile 'sessions\a:stream')) 'Reject traversal and alternate streams'
+            } finally {
+                $env:LOCALAPPDATA=$oldLocal
+                $script:CasHome=$script:OriginalHome
+                $script:CasVault=$script:OriginalVault
+                $script:CasAuth=Join-Path $script:CasHome 'auth.json'
+                $script:CasConfig=Join-Path $script:CasHome 'config.toml'
+            }
+        }
+    }
     Assert-Test ((Get-CasCloseDelay) -eq 6) 'Delay defaults to six seconds'
     foreach ($seconds in @(1,3,60)) {
         Set-CasCloseDelay $seconds
@@ -285,7 +392,26 @@ try {
     $script:FakeLaunch='cli-only'; $script:FakeRunning=$true
     Assert-Test (@(Get-CasDesktopProcesses $fakeInstall).Count -eq 0) 'CLI process cannot satisfy desktop readiness'
     $script:FakeLaunch='success'; $script:FakeRunning=$false
+    if ($env:OS -eq 'Windows_NT') {
+        $latest=Update-CasAccountBackup -NewPassword 'switch-test-synthetic'
+        Save-CasSecret (Get-CasSlotPath 2) (New-TestAuth 'bob' 'changed-session')
+    }
     $selected=Invoke-CasSwitch 2 $fakeInstall
+    if ($env:OS -eq 'Windows_NT') {
+        $previous=Join-Path (Split-Path $latest) 'previous.casbackup'
+        Assert-Test (!$script:CasAutoWarning -and (Test-Path $previous)) 'Switch automatically rotates the verified account backup'
+        [CasArchive]::Read($latest,'switch-test-synthetic',$null,{})
+        [CasArchive]::Read($previous,'switch-test-synthetic',$null,{})
+        $lastHash=(Get-FileHash $latest).Hash
+        $previousHash=(Get-FileHash $previous).Hash
+        $null=Invoke-CasSwitch 4 $fakeInstall
+        Assert-Test (!$script:CasAutoWarning -and (Get-FileHash $latest).Hash -eq $lastHash -and (Get-FileHash $previous).Hash -eq $previousHash) 'Switch without session changes preserves both archive versions'
+        & {
+            function Update-CasAccountBackup { throw 'Simulated disk failure' }
+            $done=Invoke-CasSwitch 2 $fakeInstall
+            Assert-Test ($script:CasAutoWarning -and $done.Id -eq $selected.Id -and !(Get-CasStatus).Pending -and (Get-FileHash $latest).Hash -eq $lastHash) 'Backup failure preserves committed switch and previous backup'
+        }
+    }
     Assert-Test ($selected.Email -eq 'bob@example.test' -and (Get-CasAccount (Read-CasLive)).Id -eq (Get-CasAccount $b).Id) 'Full switch commits selected local identity'
     Assert-Test (-not (Get-CasStatus).Pending) 'Successful switch clears pending marker'
     Assert-Test (-not [IO.File]::Exists((Join-Path $script:CasVault 'transaction.dpapi'))) 'Successful switch discards stale recovery snapshot'
@@ -317,13 +443,30 @@ try {
         $script:FakeLoginCalls++
         if ($script:FakeLoginResult -eq 'callback' -and -not $DeviceCode) { [IO.File]::WriteAllText($ErrorPath,'Error logging in: socket access forbidden (os error 10013)') }
         if ($script:FakeLoginResult -eq 'success' -or ($script:FakeLoginResult -eq 'callback' -and $DeviceCode)) { Write-CasAtomic (Join-Path $LoginHome 'auth.json') (New-TestAuth 'alice' 'fresh-isolated') }
+        if ($script:FakeLoginResult -eq 'new') { Write-CasAtomic (Join-Path $LoginHome 'auth.json') (New-TestAuth 'frank' 'new-sign-in') }
         $exitCode=if ($script:FakeLoginResult -eq 'exit' -or ($script:FakeLoginResult -eq 'callback' -and -not $DeviceCode)) { 2 } else { 0 }
         $p=[pscustomobject]@{HasExited=$true;ExitCode=$exitCode}
         $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { }
         $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
         return $p
     }
+    if ($env:OS -eq 'Windows_NT') {
+        $script:FakeLoginResult='new'
+        $beforeAdd=(Get-FileHash $latest).Hash
+        $newSlot=Get-CasNextSlot
+        $null=Add-CasLogin $newSlot $fakeInstall
+        $afterAdd=(Get-FileHash $latest).Hash
+        Assert-Test (!$script:CasAutoWarning -and $afterAdd -ne $beforeAdd -and (Get-FileHash $previous).Hash -eq $beforeAdd) 'New sign-in rotates account backup before any switch'
+        $script:FakeLoginResult='success'
+    }
     $signedIn=Add-CasLogin 1 $fakeInstall
+    if ($env:OS -eq 'Windows_NT') {
+        $afterLogin=(Get-FileHash $latest).Hash
+        Assert-Test (!$script:CasAutoWarning -and $afterLogin -ne $afterAdd -and (Get-FileHash $previous).Hash -eq $afterAdd) 'Reauthentication refreshes backup and preserves last version'
+        $expected=@{}
+        foreach ($slot in @(Get-CasSlotNumbers)) { $expected[$slot]=Read-CasSecret (Get-CasSlotPath $slot) }
+        Assert-Test (Test-CasAccountSnapshot $latest 'switch-test-synthetic' $expected {}) 'Archive contains every saved session including new and renewed logins'
+    }
     Assert-Test ($signedIn.Email -eq 'alice@example.test') 'Isolated official-login result saved into correct slot'
     Assert-Test ([Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasAuth)) -eq $beforeLogin) 'Adding account leaves active auth unchanged'
     Assert-Test (@(Get-ChildItem -LiteralPath $script:CasVault -Directory -Filter 'login-*').Count -eq 0) 'Temporary sign-in credentials cleaned up'
@@ -340,6 +483,9 @@ try {
     Assert-Throws { Add-CasLogin (Get-CasNextSlot) $fakeInstall } 'LOGIN_NOAUTH' 'Successful CLI exit without auth is reported separately'
     Assert-Test ([Convert]::ToBase64String([IO.File]::ReadAllBytes($script:CasAuth)) -eq $beforeLogin -and [Convert]::ToBase64String([IO.File]::ReadAllBytes((Get-CasSlotPath 2))) -eq $savedBefore) 'Failed sign-in leaves live and saved accounts unchanged'
     Assert-Test (@(Get-ChildItem -LiteralPath $script:CasVault -Directory -Filter 'login-*').Count -eq 0) 'Failed sign-in cleans up isolated temporary homes'
+    if ($env:OS -eq 'Windows_NT') {
+        Assert-Test ((Get-FileHash $latest).Hash -eq $afterLogin -and (Get-FileHash $previous).Hash -eq $afterAdd) 'Failed and identical logins leave both archives unchanged'
+    }
     Write-Host ''
     Write-Host ("All $script:Passed checks passed. No real account or desktop app was used.") -ForegroundColor Cyan
     if ($env:OS -eq 'Windows_NT') { Write-Host 'Windows DPAPI and private folder permissions were exercised.' }
